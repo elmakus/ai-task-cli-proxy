@@ -13,6 +13,7 @@ from PIL import Image
 import sys
 from types import SimpleNamespace
 from types import ModuleType
+from unittest.mock import Mock
 
 import pytest
 
@@ -35,6 +36,8 @@ class _Coordinator:
 
 
 class _CoordinatorEntity(_Coordinator):
+    available = True
+
     def __init__(self, coordinator):
         self.coordinator = coordinator
 
@@ -70,8 +73,8 @@ class _ConfigFlow:
     def _get_reconfigure_entry(self):
         return self.config_entry
 
-    def async_update_reload_and_abort(self, entry, *, data_updates, **kwargs):
-        return {"type": "abort", "entry": entry, "data_updates": data_updates}
+    def async_abort(self, **kwargs):
+        return {"type": "abort", **kwargs}
 
 
 class _OptionsFlow:
@@ -98,6 +101,7 @@ class _GenImageTaskResult:
     model: str
     width: int | None = None
     height: int | None = None
+    revised_prompt: str | None = None
 
 
 @dataclass
@@ -285,7 +289,7 @@ def test_image_attachment_is_sent_as_gemini_inline_data(
             "api_key": "not-a-real-key",
         },
     )
-    entry.runtime_data = None
+    entry.runtime_data = SimpleNamespace(data=[entry.options["model"]])
     entity = integration.CLIProxyAPIImageTaskEntity(entry)
     entity.hass = _FakeHass()
     entity.entity_id = "ai_task.cli_proxy"
@@ -356,7 +360,15 @@ def _entity_for_test():
             "api_key": "not-a-real-key",
         },
     )
-    entry.runtime_data = None
+    entry.runtime_data = SimpleNamespace(
+        data=[
+            entry.options["model"],
+            "antigravity/gemini-3-pro-image-preview",
+            "google-paid/gemini-3.1-flash-image",
+            "gpt-image-2.6",
+            "gpt-image-2.6-flare",
+        ]
+    )
     entity = integration.CLIProxyAPIImageTaskEntity(entry)
     entity.hass = _FakeHass()
     entity.entity_id = "ai_task.image_generation"
@@ -517,6 +529,24 @@ def test_rejects_aggregate_attachment_size(
     assert session.called is False
 
 
+def test_attachments_at_exact_combined_limit(tmp_path, monkeypatch):
+    ref = tmp_path / "ref.png"
+    ref.write_bytes(PNG)
+    attachment = SimpleNamespace(path=ref, mime_type="image/png")
+    monkeypatch.setattr(integration, "MAX_ATTACHMENT_BYTES", 2 * len(PNG))
+    session = _FakeSession()
+    monkeypatch.setattr(integration, "async_get_clientsession", lambda _: session)
+
+    asyncio.run(
+        _entity_for_test()._async_generate_image(
+            _task_for_test(attachment, attachment), _FakeChatLog()
+        )
+    )
+    parts = session.payload["contents"][0]["parts"][1:]
+    decoded = [base64.b64decode(part["inlineData"]["data"]) for part in parts]
+    assert decoded == [PNG, PNG]
+
+
 @pytest.mark.parametrize("status", [401, 403, 429, 500])
 def test_http_error_is_reported(monkeypatch: pytest.MonkeyPatch, status: int):
     from aiohttp import ClientResponseError
@@ -623,13 +653,23 @@ def test_rejects_invalid_json_body(monkeypatch: pytest.MonkeyPatch):
 
 def test_can_find_image_in_second_candidate(monkeypatch: pytest.MonkeyPatch):
     response = _generated_response()
+    response["candidates"][0]["content"]["parts"].append({"text": " drawing"})
     response["candidates"].insert(0, {"content": {"parts": [{"text": "thinking"}]}})
+    other_image = base64.b64encode(_image_bytes("JPEG")).decode()
+    other_parts = [
+        {"text": "another idea"},
+        {"inlineData": {"mimeType": "image/jpeg", "data": other_image}},
+    ]
+    response["candidates"].append({"content": {"parts": other_parts}})
     session = _ControlledSession(_ControlledResponse(response))
     monkeypatch.setattr(integration, "async_get_clientsession", lambda _hass: session)
+    log = _FakeChatLog()
     result = asyncio.run(
-        _entity_for_test()._async_generate_image(_task_for_test(), _FakeChatLog())
+        _entity_for_test()._async_generate_image(_task_for_test(), log)
     )
     assert result.image_data == PNG
+    assert log.content[0].content == "finished drawing"
+    assert result.revised_prompt is None
 
 
 def test_options_flow_keeps_existing_model(monkeypatch: pytest.MonkeyPatch):
@@ -665,11 +705,17 @@ def test_reconfigure_same_url_keeps_entry_id_and_old_key(monkeypatch: pytest.Mon
 
     flow = config_flow.CLIProxyAPIConfigFlow()
     entry = SimpleNamespace(
+        entry_id="entry-id",
         unique_id="http://original.example:8317",
+        update_listeners=[Mock()],
+        runtime_data=SimpleNamespace(reload_on_update=False),
         options={},
         data={"base_url": "http://original.example:8317", "api_key": "old-secret"},
     )
     flow.config_entry = entry
+    entries = Mock()
+    entries.async_update_entry.return_value = False
+    flow.hass = SimpleNamespace(config_entries=entries)
 
     async def check_connection(_hass, _base_url, _api_key, *_args):
         return None
@@ -682,12 +728,18 @@ def test_reconfigure_same_url_keeps_entry_id_and_old_key(monkeypatch: pytest.Mon
             }
         )
     )
-    assert result["type"] == "abort"
-    assert result["entry"] is entry
-    assert result["data_updates"] == {
-        "base_url": "http://original.example:8317",
-        "api_key": "old-secret",
+    assert result == {
+        "type": "abort",
+        "reason": "reconfigure_successful",
+        "translation_domain": "homeassistant",
     }
+    entries.async_update_entry.assert_called_once_with(
+        entry,
+        data={"base_url": "http://original.example:8317", "api_key": "old-secret"},
+        options={},
+        unique_id="http://original.example:8317",
+    )
+    entries.async_schedule_reload.assert_called_once_with("entry-id")
     assert flow._last_unique_id == entry.unique_id
 
 
@@ -867,9 +919,9 @@ def test_models_response_limit(monkeypatch):
 
 def test_english_translations_match_strings():
     root = Path(__file__).resolve().parents[1] / "custom_components/ai_task_cli_proxy"
-    assert json.loads((root / "strings.json").read_text()) == json.loads(
-        (root / "translations/en.json").read_text()
-    )
+    strings = json.loads((root / "strings.json").read_text())
+    assert strings["config"]["abort"]["unique_id_mismatch"]
+    assert strings == json.loads((root / "translations/en.json").read_text())
 
 
 def test_filter_image_models():
@@ -908,7 +960,15 @@ def test_openai_images_api(monkeypatch, tmp_path, with_reference):
         "model": "gpt-image-2.6",
     }
     response = _ControlledResponse(
-        {"data": [{"b64_json": base64.b64encode(PNG).decode()}], "output_format": "png"}
+        {
+            "data": [
+                {
+                    "b64_json": base64.b64encode(PNG).decode(),
+                    "revised_prompt": "A synthetic drawing",
+                }
+            ],
+            "output_format": "png",
+        }
     )
     session = _ControlledSession(response)
     monkeypatch.setattr(integration, "async_get_clientsession", lambda _: session)
@@ -917,9 +977,11 @@ def test_openai_images_api(monkeypatch, tmp_path, with_reference):
         ref = tmp_path / "ref.png"
         ref.write_bytes(PNG)
         task.attachments = [SimpleNamespace(path=ref, mime_type="image/png")]
-    result = asyncio.run(entity._async_generate_image(task, _FakeChatLog()))
+    log = _FakeChatLog()
+    result = asyncio.run(entity._async_generate_image(task, log))
     assert result.image_data == PNG
     assert result.model == "gpt-image-2.6"
+    assert result.revised_prompt == log.content[0].content == "A synthetic drawing"
     endpoint = session.endpoint
     assert endpoint.endswith(
         "/v1/images/" + ("edits" if with_reference else "generations")
@@ -987,6 +1049,7 @@ def test_default_model_background_and_legacy_entry(monkeypatch):
     monkeypatch.setattr(integration, "async_get_clientsession", lambda _: session)
     result = asyncio.run(entity._async_generate_image(_task_for_test(), _FakeChatLog()))
     assert result.model == "gpt-image-2.6-flare"
+    assert result.revised_prompt is None
     assert session.payload["background"] == "transparent"
     assert session.payload["output_format"] == "png"
     assert session.endpoint.endswith("/v1/images/generations")

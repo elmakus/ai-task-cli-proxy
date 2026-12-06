@@ -156,9 +156,9 @@ python -m pytest -q tests/
 ```
 
 
-Native AI Task integration and service tests use pinned HA 2026.11.0 fixtures
+Native AI Task integration and service tests use pinned HA Core 2026.12.0 fixtures
 and synthetic HTTP responses. Run them separately from the lightweight tests
-(which install HA stubs), using Python 3.14:
+(which install HA stubs), using Python 3.14.10:
 
 ```sh
 python -m pip install -r requirements-native-tests.txt

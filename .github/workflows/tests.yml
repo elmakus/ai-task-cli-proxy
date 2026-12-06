@@ -43,7 +43,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.14"
+          python-version: "3.14.10"
       - name: Install pinned native test dependencies
         run: python -m pip install -r requirements-native-tests.txt
       - name: Strict typing

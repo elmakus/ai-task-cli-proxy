@@ -5,7 +5,7 @@ import base64
 import json
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from aiohttp import StreamReader
 from aiohttp.base_protocol import BaseProtocol
 from PIL import Image
@@ -74,10 +74,12 @@ async def test_actual_ha_result(hass, split):
                                     "mimeType": "image/png",
                                     "data": base64.b64encode(image).decode(),
                                 }
-                            }
+                            },
+                            {"text": "Selected image"},
                         ]
                     }
-                }
+                },
+                {"content": {"parts": [{"text": "Another candidate"}]}},
             ]
         }
     ).encode()
@@ -94,6 +96,7 @@ async def test_actual_ha_result(hass, split):
         },
     )
     entry.runtime_data = adapter.CLIProxyAPICoordinator(hass, entry)
+    entry.runtime_data.async_set_updated_data([entry.options["model"]])
     entity = adapter.CLIProxyAPIImageTaskEntity(entry)
     entity.hass = hass
     entity.entity_id = "ai_task.audit_fixture"
@@ -110,12 +113,21 @@ async def test_actual_ha_result(hass, split):
     assert isinstance(result, ai_task.GenImageTaskResult)
     assert result.image_data == image
     assert isinstance(assistant_contents[0], conversation.AssistantContent)
+    assert assistant_contents[0].content == "Selected image"
+    assert result.revised_prompt is None
 
 
-async def test_native_service(hass, enable_custom_integrations, tmp_path):
-    """Exercise actual integration setup, entity registration and AI Task service."""
+@pytest.mark.parametrize(
+    "catalog",
+    [None, ["antigravity/gemini-3-pro-image-preview"]],
+    ids=["provider-unavailable", "selected-model-absent"],
+)
+async def test_native_service(hass, enable_custom_integrations, tmp_path, catalog):
+    """Reject generation until a catalog refresh restores the selected route."""
+    from homeassistant.exceptions import HomeAssistantError
     from homeassistant.setup import async_setup_component
     from homeassistant.helpers import entity_registry as er
+    from custom_components.ai_task_cli_proxy import providers
 
     hass.config.media_dirs = {"local": str(tmp_path)}
     assert await async_setup_component(hass, "homeassistant", {})
@@ -161,20 +173,42 @@ async def test_native_service(hass, enable_custom_integrations, tmp_path):
             ]
         }
     ).encode()
-    session = SimpleNamespace(post=lambda *args, **kwargs: Response(raw, True))
-    with patch.object(adapter, "async_get_clientsession", return_value=session):
-        result = await hass.services.async_call(
+
+    async def generate():
+        return await hass.services.async_call(
             "ai_task",
             "generate_image",
             {"entity_id": entity_id, "task_name": "audit", "instructions": "synthetic"},
             blocking=True,
             return_response=True,
         )
+
+    coordinator = entry.runtime_data
+    if catalog is None:
+        coordinator.async_set_update_error(HomeAssistantError("synthetic outage"))
+    else:
+        coordinator.async_set_updated_data(catalog)
+    session = SimpleNamespace(post=Mock(return_value=Response(raw, True)))
+    with (
+        patch.object(adapter, "async_get_clientsession", return_value=session),
+        patch.object(
+            providers, "async_fetch_catalog", wraps=providers.async_fetch_catalog
+        ) as fetch,
+    ):
+        with pytest.raises(HomeAssistantError) as exc:
+            await generate()
+        assert exc.value.translation_key == "model_unavailable"
+        session.post.assert_not_called()
+        await coordinator.async_refresh()
+        result = await generate()
+        session.post.assert_called_once()
+        fetch.assert_awaited_once()
     assert result is not None
     assert result["mime_type"] == "image/png"
     assert result["width"] == 2
     assert result["height"] == 3
     assert result["model"] == "antigravity/gemini-3.1-flash-image"
+    assert result["revised_prompt"] == "synthetic"
     assert result["media_source_id"].startswith("media-source://ai_task/")
     assert result["url"]
     assert any(
@@ -220,7 +254,13 @@ async def test_native_options_flow(hass, enable_custom_integrations, tmp_path):
             else ["antigravity/gemini-3.1-flash-image"]
         )
 
-    with patch.object(config_flow, "async_list_models", side_effect=catalog):
+    coordinator = entry.runtime_data
+    with (
+        patch.object(config_flow, "async_list_models", side_effect=catalog),
+        patch.object(
+            providers, "async_fetch_catalog", wraps=providers.async_fetch_catalog
+        ) as fetch,
+    ):
         result = await hass.config_entries.options.async_init(entry.entry_id)
         assert result["type"] == "menu"
         flow_id = result["flow_id"]
@@ -236,7 +276,9 @@ async def test_native_options_flow(hass, enable_custom_integrations, tmp_path):
             flow_id, {"model": "gpt-image-2"}
         )
         assert result["type"] == "create_entry"
-    await hass.async_block_till_done()
+        await hass.async_block_till_done()
+    fetch.assert_awaited_once()
+    assert entry.runtime_data is coordinator
     assert entry.options["provider"] == providers.CHATGPT
     assert entry.options["model"] == "gpt-image-2"
     assert entry.options["background"] == "transparent"
@@ -284,7 +326,12 @@ async def test_native_default_transparent_png(
     rgba.save(image, format="PNG")
     raw = json.dumps(
         {
-            "data": [{"b64_json": base64.b64encode(image.getvalue()).decode()}],
+            "data": [
+                {
+                    "b64_json": base64.b64encode(image.getvalue()).decode(),
+                    "revised_prompt": "A translucent synthetic icon",
+                }
+            ],
             "output_format": "png",
         }
     ).encode()
@@ -305,6 +352,7 @@ async def test_native_default_transparent_png(
             return_response=True,
         )
     assert result["model"] == "gpt-image-2.6-flare"
+    assert result["revised_prompt"] == "A translucent synthetic icon"
     assert len(calls) == 1
     assert calls[0][0] == "http://unused.invalid/v1/images/generations"
     assert calls[0][1]["background"] == "transparent"

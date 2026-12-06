@@ -29,7 +29,7 @@ from .const import (
     DEFAULT_MODEL,
     DOMAIN,
 )
-
+from .coordinator import CLIProxyAPIConfigEntry
 from .providers import (
     CONF_PROVIDER,
     CONF_SAVED_MODELS,
@@ -66,6 +66,20 @@ def _normalize_base_url(value: str) -> str | None:
         return None
 
 
+async def _async_connection_models(
+    hass: HomeAssistant, base_url: str, api_key: str, provider: str
+) -> tuple[list[str], str | None]:
+    """Return selectable models or the form error for this connection."""
+    try:
+        rows = await async_fetch_catalog(hass, base_url, api_key)
+    except ConfigEntryAuthFailed:
+        return [], "invalid_auth"
+    except HomeAssistantError:
+        return [], "cannot_connect"
+    models = filter_models(rows, provider)
+    return models, None if models else "model_unavailable"
+
+
 async def _async_check_connection(
     hass: HomeAssistant,
     base_url: str,
@@ -74,15 +88,33 @@ async def _async_check_connection(
     model: str = DEFAULT_MODEL,
 ) -> str | None:
     """Check authentication and the selected image route without generation."""
-    try:
-        rows = await async_fetch_catalog(hass, base_url, api_key)
-    except ConfigEntryAuthFailed:
-        return "invalid_auth"
-    except HomeAssistantError:
-        return "cannot_connect"
-    if model not in filter_models(rows, provider):
-        return "model_unavailable"
-    return None
+    models, error = await _async_connection_models(hass, base_url, api_key, provider)
+    if error:
+        return error
+    return None if model in models else "model_unavailable"
+
+
+def _model_options(entry: ConfigEntry, provider: str, model: str) -> dict[str, Any]:
+    """Apply a model selection while preserving other settings and saved routes."""
+    options = dict(entry.options)
+    options.pop("google_api_key", None)
+    saved = dict(options.get(CONF_SAVED_MODELS, {}))
+    saved[active_provider(entry)] = active_model(entry)
+    saved[provider] = model
+    options.update(
+        {CONF_PROVIDER: provider, CONF_MODEL: model, CONF_SAVED_MODELS: saved}
+    )
+    return options
+
+
+def _reauth_settings(entry: ConfigEntry) -> dict[str, str]:
+    """Return the saved connection and route that reauth would update."""
+    return {
+        CONF_BASE_URL: entry.data[CONF_BASE_URL],
+        CONF_API_KEY: entry.data[CONF_API_KEY],
+        CONF_PROVIDER: active_provider(entry),
+        CONF_MODEL: active_model(entry),
+    }
 
 
 class CLIProxyAPIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -90,11 +122,51 @@ class CLIProxyAPIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
+    _reauth_api_key: str
+    _validated_settings: dict[str, str]
+    _reauth_models: list[str]
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> CLIProxyAPIOptionsFlow:
         """Expose model selection without rebuilding the config entry."""
         return CLIProxyAPIOptionsFlow()
+
+    def _finish_connection_update(
+        self,
+        entry: CLIProxyAPIConfigEntry,
+        api_key: str,
+        *,
+        base_url: str | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Apply the validated settings and schedule one reload."""
+        data = {**entry.data, CONF_API_KEY: api_key}
+        if base_url is not None:
+            data[CONF_BASE_URL] = base_url
+        # The update listener is registered before entry setup completes.
+        runtime = entry.runtime_data if entry.update_listeners else None
+        if runtime is not None:
+            # Even a same-key reauth that changes only the model needs a reload.
+            runtime.reload_on_update = True
+        changed = False
+        try:
+            changed = self.hass.config_entries.async_update_entry(
+                entry,
+                data=data,
+                options=entry.options if options is None else options,
+                unique_id=base_url or entry.unique_id,
+            )
+        finally:
+            if runtime is not None and not changed:
+                runtime.reload_on_update = False
+        if runtime is None or not changed:
+            # Failed setup has no listener; unchanged settings do not notify one.
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return self.async_abort(
+            reason="reauth_successful" if base_url is None else "reconfigure_successful",
+            translation_domain="homeassistant",
+        )
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -169,13 +241,8 @@ class CLIProxyAPIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = error
                 else:
                     await self.async_set_unique_id(base_url)
-                    return self.async_update_reload_and_abort(
-                        entry,
-                        unique_id=base_url,
-                        data_updates={
-                            CONF_BASE_URL: base_url,
-                            CONF_API_KEY: api_key,
-                        },
+                    return self._finish_connection_update(
+                        entry, api_key, base_url=base_url
                     )
 
         schema = vol.Schema(
@@ -202,26 +269,28 @@ class CLIProxyAPIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Replace only the proxy API key."""
+        """Validate the replacement key against the existing provider's catalog."""
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
             api_key = user_input[CONF_API_KEY]
-            error = await _async_check_connection(
-                self.hass,
-                entry.data[CONF_BASE_URL],
-                api_key,
-                active_provider(entry),
-                active_model(entry),
+            settings = _reauth_settings(entry)
+            unique_id = entry.unique_id
+            models, error = await _async_connection_models(
+                self.hass, settings[CONF_BASE_URL], api_key, settings[CONF_PROVIDER]
             )
             if error:
                 errors["base"] = error
             else:
-                await self.async_set_unique_id(entry.unique_id)
-                self._abort_if_unique_id_mismatch()
-                return self.async_update_reload_and_abort(
-                    entry, data_updates={CONF_API_KEY: api_key}
-                )
+                await self.async_set_unique_id(unique_id)
+                self._validated_settings = settings
+                self._reauth_api_key = api_key
+                self._reauth_models = models
+                return await self.async_step_reauth_model()
+        return self._reauth_confirm_form(errors)
+
+    def _reauth_confirm_form(self, errors: dict[str, str]) -> ConfigFlowResult:
+        """Request an API key for the current connection."""
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=vol.Schema(
@@ -232,6 +301,36 @@ class CLIProxyAPIConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
+        )
+
+    async def async_step_reauth_model(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Finish reauth with the validated route or ask for its replacement."""
+        entry = self._get_reauth_entry()
+        if self._validated_settings != _reauth_settings(entry):
+            del self._validated_settings, self._reauth_api_key, self._reauth_models
+            return self._reauth_confirm_form({"base": "reauth_settings_changed"})
+        self._abort_if_unique_id_mismatch()
+        if self._validated_settings[CONF_MODEL] in self._reauth_models:
+            return self._finish_connection_update(entry, self._reauth_api_key)
+        provider = self._validated_settings[CONF_PROVIDER]
+        if user_input is not None:
+            return self._finish_connection_update(
+                entry,
+                self._reauth_api_key,
+                options=_model_options(entry, provider, user_input[CONF_MODEL]),
+            )
+        return self.async_show_form(
+            step_id="reauth_model",
+            description_placeholders={"provider": PROVIDER_LABELS[provider]},
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_MODEL): SelectSelector(
+                        SelectSelectorConfig(options=self._reauth_models)
+                    )
+                }
+            ),
         )
 
 
@@ -293,15 +392,9 @@ class CLIProxyAPIOptionsFlow(config_entries.OptionsFlow):
             model = user_input[CONF_MODEL]
             if model not in self._models:
                 return self.async_abort(reason="invalid_model")
-            options = dict(entry.options)
-            options.pop("google_api_key", None)
-            saved = dict(options.get(CONF_SAVED_MODELS, {}))
-            saved[active_provider(entry)] = active_model(entry)
-            saved[provider] = model
-            options.update(
-                {CONF_PROVIDER: provider, CONF_MODEL: model, CONF_SAVED_MODELS: saved}
+            return self.async_create_entry(
+                title="", data=_model_options(entry, provider, model)
             )
-            return self.async_create_entry(title="", data=options)
 
         try:
             self._models = await async_list_models(self.hass, entry, provider)

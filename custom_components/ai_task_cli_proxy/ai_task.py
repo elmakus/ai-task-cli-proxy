@@ -44,20 +44,23 @@ MAX_IMAGE_PIXELS = 25_000_000
 IMAGE_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 
 
-def _read_bounded(path: Path, remaining_bytes: int) -> bytes:
-    """Read no more than the remaining attachment budget plus one byte."""
+def _read_attachment(path: Path, remaining_bytes: int) -> tuple[int, str]:
+    """Read and encode one attachment within the remaining byte budget."""
     with path.open("rb") as stream:
-        return stream.read(remaining_bytes + 1)
+        data = stream.read(remaining_bytes + 1)
+    size = len(data)
+    if size > remaining_bytes:
+        raise HomeAssistantError(
+            "Image attachments exceed the 20 MB combined limit",
+            translation_domain=DOMAIN,
+            translation_key="attachment_size",
+        )
+    return size, base64.b64encode(data).decode("ascii")
 
 
 def _serialize_payload(payload: dict[str, Any]) -> bytes:
     """Serialize and encode a request outside the event loop."""
     return json.dumps(payload).encode("utf-8")
-
-
-def _encode_attachment(data: bytes) -> str:
-    """Encode an attachment outside the event loop."""
-    return base64.b64encode(data).decode("ascii")
 
 
 def _validate_image(data: bytes, mime_type: str) -> tuple[int, int]:
@@ -147,7 +150,7 @@ def _serialize_openai_payload(
 
 def _parse_response(
     raw_response: bytearray, openai: bool = False
-) -> tuple[bytes, str, str, int, int]:
+) -> tuple[bytes, str, str | None, int, int]:
     """Parse bounded provider JSON and validate its first returned image."""
     try:
         result: Any = json.loads(raw_response)
@@ -200,11 +203,7 @@ def _parse_response(
             )
         width, height = _validate_image(data, mime)
         revised = images[0].get("revised_prompt")
-        return data, mime, revised if isinstance(revised, str) else "", width, height
-
-    response_text: list[str] = []
-    image_bytes: bytes | None = None
-    mime_type: str | None = None
+        return data, mime, revised if isinstance(revised, str) else None, width, height
 
     candidates = result.get("candidates")
     if not isinstance(candidates, list):
@@ -218,6 +217,9 @@ def _parse_response(
         parts = content.get("parts")
         if not isinstance(parts, list):
             continue
+        response_text: list[str] = []
+        image_bytes: bytes | None = None
+        mime_type: str | None = None
         for part in parts:
             if not isinstance(part, dict):
                 continue
@@ -237,14 +239,14 @@ def _parse_response(
             elif isinstance(part.get("text"), str):
                 response_text.append(part["text"])
 
-    if image_bytes is None or mime_type is None:
-        raise HomeAssistantError(
-            "CLIProxyAPI response did not include an image",
-            translation_domain=DOMAIN,
-            translation_key="missing_image",
-        )
-    width, height = _validate_image(image_bytes, mime_type)
-    return image_bytes, mime_type, "".join(response_text), width, height
+        if image_bytes is not None and mime_type is not None:
+            width, height = _validate_image(image_bytes, mime_type)
+            return image_bytes, mime_type, "".join(response_text), width, height
+    raise HomeAssistantError(
+        "CLIProxyAPI response did not include an image",
+        translation_domain=DOMAIN,
+        translation_key="missing_image",
+    )
 
 
 async def async_setup_entry(
@@ -315,7 +317,7 @@ class CLIProxyAPIImageTaskEntity(
                     translation_placeholders={"limit": str(MAX_ATTACHMENT_COUNT)},
                 )
 
-            total_attachment_bytes = 0
+            remaining_bytes = MAX_ATTACHMENT_BYTES
             for attachment in task.attachments:
                 if not attachment.mime_type.startswith("image/"):
                     raise HomeAssistantError(
@@ -324,10 +326,8 @@ class CLIProxyAPIImageTaskEntity(
                         translation_key="invalid_attachment_type",
                     )
                 try:
-                    attachment_data = await self.hass.async_add_executor_job(
-                        _read_bounded,
-                        Path(attachment.path),
-                        MAX_ATTACHMENT_BYTES - total_attachment_bytes,
+                    size, encoded = await self.hass.async_add_executor_job(
+                        _read_attachment, Path(attachment.path), remaining_bytes
                     )
                 except OSError as err:
                     raise HomeAssistantError(
@@ -336,20 +336,12 @@ class CLIProxyAPIImageTaskEntity(
                         translation_key="attachment_read",
                     ) from err
 
-                total_attachment_bytes += len(attachment_data)
-                if total_attachment_bytes > MAX_ATTACHMENT_BYTES:
-                    raise HomeAssistantError(
-                        "Image attachments exceed the 20 MB combined limit",
-                        translation_domain=DOMAIN,
-                        translation_key="attachment_size",
-                    )
+                remaining_bytes -= size
                 parts.append(
                     {
                         "inlineData": {
                             "mimeType": attachment.mime_type,
-                            "data": await self.hass.async_add_executor_job(
-                                _encode_attachment, attachment_data
-                            ),
+                            "data": encoded,
                         }
                     }
                 )
@@ -371,6 +363,12 @@ class CLIProxyAPIImageTaskEntity(
             )
         else:
             body = await self.hass.async_add_executor_job(_serialize_payload, payload)
+
+        if not self.available or model not in (self.coordinator.data or ()):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="model_unavailable"
+            )
+
         try:
             async with async_get_clientsession(self.hass).post(
                 endpoint,
@@ -433,7 +431,7 @@ class CLIProxyAPIImageTaskEntity(
         chat_log.async_add_assistant_content_without_tools(
             conversation.AssistantContent(
                 agent_id=self.entity_id,
-                content=response_text,
+                content=response_text or "",
             )
         )
         return ai_task.GenImageTaskResult(
@@ -441,6 +439,7 @@ class CLIProxyAPIImageTaskEntity(
             conversation_id=chat_log.conversation_id,
             mime_type=mime_type,
             model=model,
+            revised_prompt=response_text if openai else None,
             width=width,
             height=height,
         )

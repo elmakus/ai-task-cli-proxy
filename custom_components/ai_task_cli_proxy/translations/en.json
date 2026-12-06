@@ -27,6 +27,13 @@
         "data": {
           "api_key": "API key"
         }
+      },
+      "reauth_model": {
+        "title": "Choose a replacement image model",
+        "description": "The new API key is valid, but the previous model is unavailable for {provider}. Choose a replacement to save the new key and model.",
+        "data": {
+          "model": "Image model"
+        }
       }
     },
     "error": {
@@ -34,12 +41,14 @@
       "invalid_auth": "Invalid API key",
       "invalid_url": "Enter a valid HTTP or HTTPS URL without credentials or query parameters",
       "model_unavailable": "The selected image model is not available in the proxy catalog.",
+      "reauth_settings_changed": "The server, API key, or selected image route changed. Review the current settings and enter the API key again.",
       "key_required_for_new_url": "Enter an API key explicitly when changing the server URL."
     },
     "abort": {
       "already_configured": "This CLIProxyAPI server is already configured",
       "reconfigure_successful": "CLIProxyAPI connection updated",
-      "reauth_successful": "CLIProxyAPI reauthenticated"
+      "reauth_successful": "CLIProxyAPI reauthenticated",
+      "unique_id_mismatch": "The server does not match this configuration entry."
     }
   },
   "options": {

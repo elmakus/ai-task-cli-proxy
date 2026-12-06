@@ -63,6 +63,33 @@ async def test_health_recovery_and_model_repair(hass, enable_custom_integrations
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_dismissed_model_repair_survives_reload(hass, enable_custom_integrations):
+    assert await async_setup_component(hass, "homeassistant", {})
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"base_url": "http://proxy.invalid", "api_key": "synthetic"},
+    )
+    entry.add_to_hass(hass)
+    registry = ir.async_get(hass)
+    issue_id = f"missing_model_{entry.entry_id}"
+    with patch.object(providers, "async_fetch_catalog", return_value=CATALOG) as fetch:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        fetch.return_value = []
+        await entry.runtime_data.async_refresh()
+        registry.async_ignore(DOMAIN, issue_id, ignore=True)
+        dismissed = registry.async_get_issue(DOMAIN, issue_id).dismissed_version
+        assert dismissed is not None
+
+        await hass.config_entries.async_reload(entry.entry_id)
+        assert entry.state is ConfigEntryState.SETUP_RETRY
+        assert registry.async_get_issue(DOMAIN, issue_id).dismissed_version == dismissed
+
+        fetch.return_value = CATALOG
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        assert registry.async_get_issue(DOMAIN, issue_id) is None
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_remove_entry_with_failed_setup(hass, enable_custom_integrations):
     """A missing route creates an actionable repair, removed with its entry."""
     assert await async_setup_component(hass, "homeassistant", {})

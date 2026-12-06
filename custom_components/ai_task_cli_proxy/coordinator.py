@@ -33,6 +33,7 @@ class CLIProxyAPICoordinator(DataUpdateCoordinator[list[str]]):
             always_update=False,
         )
         self.entry = entry
+        self.reload_on_update = False
 
     async def _async_update_data(self) -> list[str]:
         """Check the proxy and selected model using only the catalog."""
